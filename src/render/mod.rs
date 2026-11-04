@@ -132,5 +132,20 @@ pub(super) fn install() {
     let overclocker_loaded = try_load_overclock_service();
     let mut sync_config = SsbuSyncConfig::vanilla();
     sync_config.overclocker = overclocker_loaded;
-    ultelier::sync_guest::install(sync_config);
+
+    // `sync_guest::install` panics when the ssbusync api is missing or is not
+    // the version we were built for, which would close the game at boot.
+    // Check first and just run without render profiles instead.
+    match ultelier::sync_guest::api_version() {
+        Some(version) if version == ultelier::sync_guest::SSBUSYNC_API_VERSION => {
+            ultelier::sync_guest::install(sync_config);
+        }
+        Some(version) => crate::utils::log_event(&format!(
+            "ssbusync api version {version} does not match the expected {}, render profiles disabled",
+            ultelier::sync_guest::SSBUSYNC_API_VERSION
+        )),
+        None => crate::utils::log_event(
+            "libssbusync not found or too old, render profiles disabled",
+        ),
+    }
 }

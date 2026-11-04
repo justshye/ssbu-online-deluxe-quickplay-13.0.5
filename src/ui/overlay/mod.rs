@@ -1,7 +1,7 @@
 use crate::{
     input_poll::InputSnapshot,
     net::{
-        is_in_valid_online_game, is_valid_online_mode, latency_slider::LatencySliderManager,
+        is_in_valid_online_game, is_online_area, latency_slider::LatencySliderManager,
         pia::StationExt,
     },
     render::profile::RenderProfileManager,
@@ -11,7 +11,7 @@ use crate::{
 use imgui_api::bindings::*;
 use ssbu_pia_interface::{NetworkInterfaceType, NetworkStability, StationConnectionManager};
 use std::fmt::Display;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use ultelier::sync_guest::{self, BufferMode, IndexMode, ResolutionLevel};
 
 static IMGUI_EMPTY_CELL_STR: &str = "---\0";
@@ -42,6 +42,20 @@ const WINDOW_HEIGHT_INTERACT: f32 = 250.0;
 const WINDOW_HEIGHT_PERFORMANCE: f32 = 180.0;
 const WINDOW_HEIGHT_DEBUG: f32 = 300.0;
 static WINDOW_STATE: AtomicUsize = AtomicUsize::new(WINDOW_STATE_HIDDEN);
+
+// Elite Smash has a different CSS layout without the banner we write to in
+// quickplay. The CSS hook asks for this small panel instead; it stays up for a
+// few frames after each request, so it disappears by itself when the screen
+// changes.
+const CSS_FALLBACK_PANEL_FRAMES: u8 = 5;
+const CSS_FALLBACK_PANEL_WIDTH: f32 = 340.0;
+const CSS_FALLBACK_PANEL_HEIGHT: f32 = 70.0;
+static CSS_FALLBACK_PANEL_COUNTDOWN: AtomicU8 = AtomicU8::new(0);
+static IMGUI_FALLBACK_WINDOW_TITLE: &str = "##css_fallback_panel\0";
+
+pub fn request_css_fallback_panel() {
+    CSS_FALLBACK_PANEL_COUNTDOWN.store(CSS_FALLBACK_PANEL_FRAMES, Ordering::Relaxed);
+}
 
 const SOURCE_DISP_WIDTH: f32 = 1920.0;
 const SOURCE_DISP_HEIGHT: f32 = 1080.0;
@@ -219,7 +233,7 @@ fn is_row_configurable(row: usize) -> bool {
 }
 
 fn poll_selected_setting(input_snapshot: &InputSnapshot) {
-    let allow_interact = is_valid_online_mode() && !is_in_valid_online_game();
+    let allow_interact = is_online_area() && !is_in_valid_online_game();
     if !allow_interact {
         return;
     }
@@ -268,7 +282,7 @@ pub fn get_fixed_height(pos: f32, cur_disp_height: f32) -> f32 {
 }
 
 unsafe fn draw_interact_table(first_col_width: f32) {
-    let is_valid_online_mode = is_valid_online_mode();
+    let is_online = is_online_area();
     let stations = StationConnectionManager::get_connected_stations();
     if !igBeginTable(
         IMGUI_TABLE_ID.as_ptr() as _,
@@ -328,7 +342,7 @@ unsafe fn draw_interact_table(first_col_width: f32) {
         ROW_NET_LATENCY,
         IMGUI_INTERACT_TABLE_ROW_NAME_STRS[ROW_NET_LATENCY],
     );
-    if is_valid_online_mode {
+    if is_online {
         let latency = LatencySliderManager::instance()
             .active_latency()
             .unwrap_or_else(|| LatencySliderManager::instance().selected_latency());
@@ -351,7 +365,7 @@ unsafe fn draw_interact_table(first_col_width: f32) {
         ROW_RENDER_PROFILE,
         IMGUI_INTERACT_TABLE_ROW_NAME_STRS[ROW_RENDER_PROFILE],
     );
-    if is_valid_online_mode {
+    if is_online {
         let rp = match is_in_valid_online_game() {
             true => RenderProfileManager::active_render_profile(),
             false => RenderProfileManager::instance().selected_render_profile(),
@@ -569,12 +583,59 @@ unsafe fn draw_debug_table(first_col_width: f32) {
     igEndTable();
 }
 
+unsafe fn draw_css_fallback_panel(res_w: u32, res_h: u32) {
+    let latency = LatencySliderManager::instance().selected_latency();
+    let rp = RenderProfileManager::instance().selected_render_profile();
+    let profile = match RenderProfileManager::instance().is_auto_mode() {
+        true => format!("Auto({})", rp),
+        false => rp.to_string(),
+    };
+    let delay_line = as_imgui_text(format!("Delay: {} [Left/Right]", latency.to_string()));
+    let profile_line = as_imgui_text(format!("Profile: {} [Up/Down]", profile));
+
+    igSetNextWindowPos(
+        ImVec2 { x: 0.0, y: 0.0 },
+        ImGuiCond_Always as i32,
+        ImVec2 { x: 0.0, y: 0.0 },
+    );
+    igSetNextWindowSize(
+        ImVec2 {
+            x: get_fixed_width(CSS_FALLBACK_PANEL_WIDTH, res_w as f32),
+            y: get_fixed_height(CSS_FALLBACK_PANEL_HEIGHT, res_h as f32),
+        },
+        ImGuiCond_Always as i32,
+    );
+    igSetNextWindowBgAlpha(0.65);
+
+    let flags = ImGuiWindowFlags_NoMouseInputs
+        | ImGuiWindowFlags_NoNavInputs
+        | ImGuiWindowFlags_NoNavFocus
+        | ImGuiWindowFlags_NoCollapse
+        | ImGuiWindowFlags_NoMove
+        | ImGuiWindowFlags_NoResize
+        | ImGuiWindowFlags_NoTitleBar
+        | ImGuiWindowFlags_NoSavedSettings;
+
+    igPushFont(std::ptr::null_mut(), get_fixed_height(16.0, res_h as f32));
+    if igBegin(
+        IMGUI_FALLBACK_WINDOW_TITLE.as_ptr() as _,
+        std::ptr::null_mut() as _,
+        flags as i32,
+    ) {
+        draw_text_cell(&delay_line);
+        draw_text_cell(&profile_line);
+    }
+    igEnd();
+    igPopFont();
+}
+
 unsafe extern "C" fn draw() {
     OVERLAY_POLLER.poll();
-    crate::net::tick_scene_transition();
     crate::net::pia::manager_stealth::tick();
     crate::net::enforce_ssbusync_arena_mark();
     crate::render::profile::maybe_reapply_match_profile();
+    crate::render::profile::maybe_fix_display_crop();
+    crate::net::stats::tick();
     let input_snapshot = OVERLAY_POLLER.snapshot();
     let toggle_window_buttons = check_overlay_toggle_buttons_pressed(&input_snapshot);
 
@@ -589,6 +650,13 @@ unsafe extern "C" fn draw() {
 
     let window_state = WINDOW_STATE.load(Ordering::SeqCst);
     if window_state == WINDOW_STATE_HIDDEN {
+        let panel_frames = CSS_FALLBACK_PANEL_COUNTDOWN.load(Ordering::Relaxed);
+        if panel_frames > 0 {
+            CSS_FALLBACK_PANEL_COUNTDOWN.store(panel_frames - 1, Ordering::Relaxed);
+            let (res_w, res_h) = get_apparent_game_resolution();
+            draw_css_fallback_panel(res_w, res_h);
+            return;
+        }
         // Workaround: submit a invisible window to avoid draw hook spam when no draw calls submitted.
         draw_hidden_workaround_window();
         return;
@@ -651,8 +719,8 @@ unsafe extern "C" fn draw() {
         std::ptr::null_mut() as _,
         flags as i32,
     ) {
-        igPopFont();
         igEnd();
+        igPopFont();
         return;
     }
 

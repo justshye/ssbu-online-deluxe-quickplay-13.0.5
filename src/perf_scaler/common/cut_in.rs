@@ -42,7 +42,6 @@ unsafe extern "C" fn global_critical_hit_fighter_frame(fighter: &mut L2CFighterC
     }
 
     let is_slow = SlowModule::is_slow(fighter.module_accessor);
-    println!("is_slow={}, entry_id={}", is_slow, entry_id);
 
     if is_slow {
         CRITICAL_HIT_COOLDOWN[entry_id as usize]
@@ -50,18 +49,9 @@ unsafe extern "C" fn global_critical_hit_fighter_frame(fighter: &mut L2CFighterC
     } else {
         let prev = CRITICAL_HIT_COOLDOWN[entry_id as usize].fetch_sub(1, Ordering::SeqCst);
         let cooldown_frames_left = prev - 1;
-
-        println!(
-            "[CRITICAL_HIT_DRS] critical hit finish cooldown frames left: {}",
-            cooldown_frames_left
-        );
         if cooldown_frames_left <= 0 {
             pop_dynamic_res_report();
             CRITICAL_HIT_ACTIVE[entry_id as usize].store(false, Ordering::SeqCst);
-            println!(
-                "[CRITICAL_HIT_DRS] intensive_frame_end entry_id={}",
-                entry_id
-            );
         }
     }
 }
@@ -84,22 +74,13 @@ unsafe fn fighter_cut_in_start(
         cut_in_priority
     );
 
-    println!("[CRITICAL_HIT_DRS] FighterCutInStart");
     let entry_id = WorkModule::get_int(boma, *FIGHTER_INSTANCE_WORK_ID_INT_ENTRY_ID);
     if !is_valid_fighter_entry_id(entry_id) {
-        println!(
-            "[CRITICAL_HIT_DRS] ERROR: FigherCutInStart called on invalid entry_id={}",
-            entry_id
-        );
         return;
     }
     CRITICAL_HIT_COOLDOWN[entry_id as usize]
         .store(CRITICAL_HIT_FINISH_COOLDOWN_FRAMES, Ordering::SeqCst);
     if !CRITICAL_HIT_ACTIVE[entry_id as usize].swap(true, Ordering::SeqCst) {
-        println!(
-            "[CRITICAL_HIT_DRS] intensive_frame_start, entry_id={}",
-            entry_id
-        );
         push_dynamic_res_report();
     }
 }

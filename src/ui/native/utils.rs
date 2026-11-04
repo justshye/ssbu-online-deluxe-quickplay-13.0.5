@@ -9,6 +9,8 @@ pub fn set_text_string(pane: *mut Pane, string: *const u8);
 pub fn find_pane_by_name_recursive(pane: *const Pane, s: *const u8) -> *mut Pane;
 
 pub trait PaneExt {
+    fn info_string(&self) -> String;
+    fn tree_string(&self, max_nodes: usize) -> String;
     fn print_info(&self);
     fn print_tree(&self);
     fn is_visible(&self) -> bool;
@@ -26,8 +28,8 @@ pub trait PaneExt {
 }
 
 impl PaneExt for Pane {
-    fn print_info(&self) {
-        println!(
+    fn info_string(&self) -> String {
+        format!(
             "{}: Visible({}), BasePos({}), Pos({},{},{}), Alpha({},{},{})",
             self.get_name(),
             self.is_visible(),
@@ -38,7 +40,41 @@ impl PaneExt for Pane {
             self.alpha,
             self.global_alpha,
             self.influenced_alpha(),
-        );
+        )
+    }
+
+    fn print_info(&self) {
+        println!("{}", self.info_string());
+    }
+
+    /// Indented dump of this pane and its descendants, cut off after
+    /// `max_nodes` panes so a huge layout can't flood the log.
+    fn tree_string(&self, max_nodes: usize) -> String {
+        let mut out = String::new();
+        let mut count = 0;
+        let mut stack = vec![(self, 0usize)];
+
+        while let Some((node, depth)) = stack.pop() {
+            if count >= max_nodes {
+                out.push_str("... (truncated)\n");
+                break;
+            }
+            count += 1;
+            out.push_str(&"  ".repeat(depth));
+            out.push_str(&node.info_string());
+            out.push('\n');
+
+            let mut children = Vec::new();
+            let mut current = node.children();
+            while let Some(child) = current {
+                children.push(&*child);
+                current = child.next();
+            }
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+        out
     }
 
     // dont use recursive impl, since overloading the stack will cause a crash

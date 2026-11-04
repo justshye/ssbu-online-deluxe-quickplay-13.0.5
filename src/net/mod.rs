@@ -1,6 +1,7 @@
 pub mod latency_slider;
 pub mod ldn;
 pub mod pia;
+pub mod stats;
 
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -27,6 +28,17 @@ pub enum MatchConnectionStatus {
     OnlineQuickPlay = 3,
 }
 
+impl MatchConnectionStatus {
+    fn from_bits(bits: u8) -> Self {
+        match bits {
+            1 => Self::OnlineLocal,
+            2 => Self::OnlineArena,
+            3 => Self::OnlineQuickPlay,
+            _ => Self::Offline,
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchStatus {
@@ -44,44 +56,33 @@ extern "C" {
     fn get_fighter_entry_count() -> i32;
 }
 
-const TRANSITION_GRACE_FRAME_COUNT: u64 = 300;
-static TRANSITION_GRACE_FRAMES: AtomicU64 = AtomicU64::new(TRANSITION_GRACE_FRAME_COUNT);
-
-/// Called from scene-init and stage-load hooks: a transition is starting.
-pub fn note_scene_transition() {
-    TRANSITION_GRACE_FRAMES.store(TRANSITION_GRACE_FRAME_COUNT, Ordering::SeqCst);
-}
-
-/// Called once per frame from the overlay draw loop.
-pub fn tick_scene_transition() {
-    let frames = TRANSITION_GRACE_FRAMES.load(Ordering::SeqCst);
-    if frames > 0 {
-        TRANSITION_GRACE_FRAMES.store(frames - 1, Ordering::SeqCst);
-    }
-}
-
-#[inline]
-pub fn is_scene_transition_active() -> bool {
-    TRANSITION_GRACE_FRAMES.load(Ordering::SeqCst) > 0
-}
-
 #[skyline::hook(offset = 0x235aaa0, inline)]
 unsafe fn main_menu_init(_: &InlineCtx) {
-    note_scene_transition();
-    // No resetear si estamos en Quickplay activo — las transiciones internas
-    // del matchmaking pueden disparar este hook brevemente
-    if MATCH_CONNECTION_STATUS.load(Ordering::SeqCst) == MatchConnectionStatus::OnlineQuickPlay as u8 {
+    // Quickplay keeps its tracked state only while a pia connection is alive:
+    // matchmaking can pass through this hook briefly, but once the connection
+    // is gone we really are back at the main menu and must not stay "online".
+    if is_online_quickplay_mode() && is_connected() {
+        log_status("main menu init (kept quickplay)");
         return;
     }
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::Offline as u8, Ordering::SeqCst);
     update_match_status(MatchStatus::Inactive, false);
+    log_status("main menu init");
 }
 
-#[skyline::hook(offset = 0x22da160, inline)]
+// The three online scene hooks sit inside the game's scene factories (13.0.5),
+// right where each factory stores the vtable of the scene it creates:
+//   0x22d9d10 -> OnlineMeleeAnyScene      (quickplay and elite smash)
+//   0x22d9c40 -> OnlineMeleeParallelScene (background matchmaking)
+//   0x22d9b50 -> OnlineMeleeRoomTopScene  (battle arenas)
+//   0x22d7078 -> OnlineTournamentEntranceScene (online tourney, see below)
+// Same offsets as upstream 1.4.3; libssbusync hooks the same spots 4 bytes
+// later. Quickplay is then reported to ssbusync as an arena (see
+// `mark_arena_mode_for_ssbusync`) so it doesn't block the render profiles.
+#[skyline::hook(offset = 0x22d9d10, inline)]
 unsafe fn online_melee_any_init(_: &InlineCtx) {
-    note_scene_transition();
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(
@@ -90,11 +91,12 @@ unsafe fn online_melee_any_init(_: &InlineCtx) {
     );
     update_match_status(MatchStatus::Inactive, false);
     mark_arena_mode_for_ssbusync();
+    crate::ui::native::request_css_layout_dump();
+    log_status("quickplay init");
 }
 
-#[skyline::hook(offset = 0x22da090, inline)]
+#[skyline::hook(offset = 0x22d9c40, inline)]
 unsafe fn online_bg_matchmaking_init(_: &InlineCtx) {
-    note_scene_transition();
     LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
     ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(
@@ -103,12 +105,31 @@ unsafe fn online_bg_matchmaking_init(_: &InlineCtx) {
     );
     update_match_status(MatchStatus::Inactive, false);
     mark_arena_mode_for_ssbusync();
+    crate::ui::native::request_css_layout_dump();
+    log_status("background matchmaking init");
 }
 
-#[skyline::hook(offset = 0x22d9fa0, inline)]
+// Online Tourney (every variant goes through its entrance scene). Same kind of
+// spot as the hooks above: the factory of OnlineTournamentEntranceScene
+// (0x22d6fd0) storing its vtable (0x50b94b8). Tracked like quickplay.
+#[skyline::hook(offset = 0x22d7078, inline)]
+unsafe fn online_tourney_init(_: &InlineCtx) {
+    LOCAL_ROOM_PANE_HANDLE.store(0, Ordering::SeqCst);
+    ONLINE_ARENA_PANE_HANDLE.store(0, Ordering::SeqCst);
+    MATCH_CONNECTION_STATUS.store(
+        MatchConnectionStatus::OnlineQuickPlay as u8,
+        Ordering::SeqCst,
+    );
+    update_match_status(MatchStatus::Inactive, false);
+    mark_arena_mode_for_ssbusync();
+    crate::ui::native::request_css_layout_dump();
+    log_status("online tourney init");
+}
+
+#[skyline::hook(offset = 0x22d9b50, inline)]
 unsafe fn online_arena_menu_init(_: &InlineCtx) {
-    note_scene_transition();
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::OnlineArena as u8, Ordering::SeqCst);
+    log_status("arena menu init");
 }
 
 #[skyline::hook(offset = 0x18881f0, inline)]
@@ -121,27 +142,24 @@ unsafe fn online_arena_room_update(_: &skyline::hooks::InlineCtx) {
 
 #[skyline::hook(offset = 0x1887b1c, inline)]
 unsafe fn online_arena_room_init(ctx: &skyline::hooks::InlineCtx) {
-    note_scene_transition();
     let panel = *((*((ctx.registers[0].x() + 8) as *const u64) + 0x10) as *const u64);
     ONLINE_ARENA_PANE_HANDLE.store(panel, Ordering::SeqCst);
-    CURRENT_ARENA_ID = String::from_utf16(std::slice::from_raw_parts(
+    CURRENT_ARENA_ID = String::from_utf16_lossy(std::slice::from_raw_parts(
         ctx.registers[3].x() as *const u16,
         5,
-    ))
-    .unwrap();
+    ));
     update_match_status(MatchStatus::Inactive, false);
 }
 
 // called on local online menu init
 #[skyline::hook(offset = 0x1bd45e0, inline)]
 unsafe fn online_local_menu_init(ctx: &InlineCtx) {
-    note_scene_transition();
-    println!("LOCAL ONLINE INIT");
     LOCAL_ONLINE_CSS_NUM_PANES_ADJUSTED = false;
     let handle = *((*((ctx.registers[0].x() + 8) as *const u64) + 0x10) as *const u64);
     LOCAL_ROOM_PANE_HANDLE.store(handle, Ordering::SeqCst);
     MATCH_CONNECTION_STATUS.store(MatchConnectionStatus::OnlineLocal as u8, Ordering::SeqCst);
     update_match_status(MatchStatus::Inactive, false);
+    log_status("local online menu init");
 }
 
 #[skyline::hook(offset = 0x1bd7a80, inline)]
@@ -161,14 +179,17 @@ unsafe fn css_player_pane_num_changed(param_1: i64, prev_num: i32, changed_by_pl
     {
         LOCAL_ONLINE_CSS_NUM_PANES_ADJUSTED = true;
         *((param_1 + 0x160) as *mut i32) = 2;
-        update_match_status(MatchStatus::Inactive, false);
     }
+    update_match_status(MatchStatus::Inactive, false);
     call_original!(param_1, prev_num, changed_by_player);
 }
 
 #[skyline::hook(offset = 0x1a12f60)]
 unsafe fn update_css(arg: u64) {
-    if is_valid_online_mode() && !is_scene_transition_active() {
+    if is_online_area() {
+        // The banner is the CSS title text (`set_txt_title_00`). When it
+        // can't be reached we fall back to a small overlay panel with the same
+        // controls.
         let l1 = *((arg + 0xe58) as *const u64);
         let l2 = if l1 == 0 {
             0
@@ -176,26 +197,37 @@ unsafe fn update_css(arg: u64) {
             *((l1 + 0x10) as *const u64)
         };
         let banner_pane1_ptr = l2 as *mut Pane;
-        if !banner_pane1_ptr.is_null() {
-            crate::ui::native::update_css_ui(banner_pane1_ptr);
+        let drawn =
+            !banner_pane1_ptr.is_null() && crate::ui::native::update_css_ui(banner_pane1_ptr);
+        if !drawn {
+            crate::ui::native::poll_css_controls();
+        }
+        // Elite Smash hides that title and shows its own header instead
+        let visible = if crate::ui::native::is_css_elite_active(arg) {
+            drawn && crate::ui::native::update_elite_banner(arg)
+        } else {
+            drawn
+        };
+        if !visible {
+            crate::ui::overlay::request_css_fallback_panel();
         }
     }
     call_original!(arg);
 }
 
-#[skyline::hook(offset = 0x25d9288, inline)]
+// 13.0.5: the stage pointer lives in x24 at this spot. Reading it from x0
+// (as 1.4.1 did) clashes with HDR's stage_config hook and crashes the game.
+#[skyline::hook(offset = 0x25d9320, inline)]
 unsafe fn on_stage_presetup(ctx: &InlineCtx) {
-    note_scene_transition();
-    let stage_base = ctx.registers[0].x();
+    let stage_base = ctx.registers[24].x();
     let stage_id = *((stage_base + 8) as *mut u32);
 
     let is_training_mode = is_training_mode();
     let is_waiting_room_stage = stage_id == 311;
 
-    println!(
-        "STAGE PRESETUP: STAGE_ID={}, IS_TRAINING_MODE={}",
-        stage_id, is_training_mode
-    );
+    crate::utils::log_event(&format!(
+        "stage presetup: stage_id={stage_id} training={is_training_mode}"
+    ));
 
     // result stage (normal) == 310
     // result stage (sephiroth) == 354
@@ -221,10 +253,13 @@ unsafe fn on_stage_presetup(ctx: &InlineCtx) {
 }
 
 fn update_match_status(match_status: MatchStatus, force_update: bool) {
+    // A match we never saw the menu for: only call it quickplay if there is a
+    // real pia connection, otherwise it's just an offline match.
     if matches!(match_status, MatchStatus::Singles | MatchStatus::Doubles)
         && MATCH_CONNECTION_STATUS.load(Ordering::SeqCst) == MatchConnectionStatus::Offline as u8
+        && is_connected()
     {
-        println!("UNTRACKED ONLINE MATCH DETECTED, ASSUMING QUICKPLAY");
+        crate::utils::log_event("untracked online match detected, assuming quickplay");
         MATCH_CONNECTION_STATUS.store(
             MatchConnectionStatus::OnlineQuickPlay as u8,
             Ordering::SeqCst,
@@ -233,11 +268,13 @@ fn update_match_status(match_status: MatchStatus, force_update: bool) {
 
     let prev = MATCH_STATUS.swap(match_status as u8, Ordering::SeqCst);
     if prev != match_status as u8 || force_update {
-        println!("UPDATE MATCH STATUS: {:?}", match_status);
+        crate::utils::log_event(&format!("match status -> {match_status:?}"));
         if match_status != MatchStatus::Inactive {
             crate::render::profile::match_init();
             crate::perf_scaler::match_init();
+            stats::match_init();
         } else {
+            stats::match_cleanup();
             latency_slider::match_cleanup();
             crate::perf_scaler::match_cleanup();
             crate::render::profile::match_cleanup();
@@ -266,9 +303,15 @@ pub fn is_valid_online_mode() -> bool {
     return true;
 
     #[cfg(not(feature = "dummy_connection"))]
-    return is_online_arena_mode()
-        || is_local_online_mode()
-        || is_online_quickplay_mode();
+    return is_online_arena_mode() || is_local_online_mode() || is_online_quickplay_mode();
+}
+
+/// True while the player is in some online menu or match: either one of the
+/// tracked online modes, or a live pia connection (covers modes we don't
+/// track explicitly, like Elite Smash).
+#[inline]
+pub fn is_online_area() -> bool {
+    is_valid_online_mode() || is_connected()
 }
 
 #[inline]
@@ -299,7 +342,6 @@ pub fn get_match_status() -> MatchStatus {
 
 const SSBUSYNC_MARK_ARENA_MODE_SYMBOL: &[u8] = b"ssbusync_restrict_mark_arena_mode\0";
 static MARK_ARENA_MODE_ADDR: AtomicUsize = AtomicUsize::new(0);
-static MARK_ARENA_MODE_COUNTDOWN: AtomicU64 = AtomicU64::new(0);
 
 fn mark_arena_mode_addr() -> Option<usize> {
     match MARK_ARENA_MODE_ADDR.load(Ordering::Acquire) {
@@ -318,14 +360,18 @@ fn mark_arena_mode_addr() -> Option<usize> {
     }
 }
 
-/// ssbusync restricts its runtime optimizations (vsync off, double buffering,
-/// etc.) to offline, arena, and local-online play. When a pia connection is
-/// established without a recognized online mode marked, it forces the vanilla
-/// runtime and keeps rejecting any non-vanilla env-flag request while in that
-/// state — which is exactly the quickplay/Elite Smash case. ssbusync exports
-/// `ssbusync_restrict_mark_arena_mode` so companion plugins can mark the
-/// session as an arena; calling it during quickplay keeps the selected render
-/// profile from being force-reverted to Vanilla.
+/// How ssbusync's online restriction works (read from libssbusync.nro, the
+/// build shipped with this mod):
+///
+/// - It keeps one restriction byte: bit 0 = pia connected, bit 1 = local
+///   online, bit 2 = arena. The byte is cleared on the main menu, on
+///   background matchmaking and from a hook in the game's scene manager that
+///   runs many times per second.
+/// - A request for non-vanilla render flags is rejected only while that byte
+///   is exactly "connected" (1): connected online with no arena/local mark,
+///   which is the quickplay / elite smash case.
+/// - `ssbusync_restrict_mark_arena_mode` only sets bit 2 (one atomic OR, no
+///   logging), so quickplay passes as an arena and the profiles are accepted.
 pub fn mark_arena_mode_for_ssbusync() {
     if let Some(addr) = mark_arena_mode_addr() {
         let func: extern "C" fn() = unsafe { std::mem::transmute(addr) };
@@ -333,31 +379,13 @@ pub fn mark_arena_mode_for_ssbusync() {
     }
 }
 
-/// Throttled variant of `mark_arena_mode_for_ssbusync` for per-frame callers.
-/// ssbusync clears its online-mode flags on every menu/scene transition, so
-/// the arena mark must be refreshed periodically; but each call also writes a
-/// log line, so this marks at most once every ~60 frames to avoid log spam.
-pub fn mark_arena_mode_for_ssbusync_throttled() {
-    let countdown = MARK_ARENA_MODE_COUNTDOWN.load(Ordering::Relaxed);
-    if countdown > 0 {
-        MARK_ARENA_MODE_COUNTDOWN.store(countdown - 1, Ordering::Relaxed);
-        return;
-    }
-    MARK_ARENA_MODE_COUNTDOWN.store(60, Ordering::Relaxed);
-    mark_arena_mode_for_ssbusync();
-}
-
-/// Keeps ssbusync's arena mark set whenever a quickplay restriction could
-/// apply: while the quickplay scene is being tracked, or while a pia
-/// connection exists (covers background matchmaking, where the tracked
-/// connection status may have been reset by passing through the main menu).
-///
-/// Skipped during scene transitions: ssbusync clears its mode flags on every
-/// transition anyway, and calling into it while the session/render state is
-/// mid-teardown is the prime suspect for crashes seen on loading screens.
+/// Called every frame. Because ssbusync clears the byte many times per second,
+/// the arena mark is put back every frame while online, so there is never a
+/// window where a profile change could be rejected. Marking costs a single
+/// atomic OR on ssbusync's side.
 pub fn enforce_ssbusync_arena_mark() {
-    if is_online_quickplay_mode() || is_connected() || is_in_real_game() {
-        mark_arena_mode_for_ssbusync_throttled();
+    if is_online_area() || is_in_real_game() {
+        mark_arena_mode_for_ssbusync();
     }
 }
 
@@ -366,9 +394,13 @@ pub fn is_in_valid_online_game() -> bool {
     is_valid_online_mode() && is_in_real_game() && is_connected()
 }
 
-#[inline]
-pub fn is_online_nextendo_redirect_active() -> bool {
-    ultelier::sync_guest::is_online_nextendo_redirect_active().unwrap_or(false)
+fn log_status(what: &str) {
+    crate::utils::log_event(&format!(
+        "{what}: connection={:?} match={:?} pia_connected={}",
+        MatchConnectionStatus::from_bits(MATCH_CONNECTION_STATUS.load(Ordering::SeqCst)),
+        get_match_status(),
+        is_connected()
+    ));
 }
 
 pub(super) fn install() {
@@ -376,6 +408,7 @@ pub(super) fn install() {
         main_menu_init,
         online_melee_any_init,
         online_bg_matchmaking_init,
+        online_tourney_init,
         online_arena_menu_init,
         online_arena_room_init,
         online_arena_room_update,

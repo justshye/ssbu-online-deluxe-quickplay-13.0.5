@@ -14,8 +14,8 @@ use ssbu_pia_interface::{
 
 use crate::{
     net::{
-        is_in_real_game, is_valid_online_mode,
-        latency_slider::{Latency, LatencySliderManager},
+        is_in_real_game,
+        latency_slider::{broadcast_latency_bits, Latency},
     },
     render::profile::{RenderProfile, RenderProfileManager, RenderProfileSettings},
 };
@@ -119,7 +119,12 @@ fn on_station_connection_changed(
     new_num_connected: usize,
 ) {
     let id = station.get_id();
-    let mut stations_table = CONNECTED_STATION_TABLE_SYNCED_INTERNAL.lock().unwrap();
+    let mut stations_table = CONNECTED_STATION_TABLE_SYNCED_INTERNAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // the manager can report the same station again (stale station
+    // replaced); keep one entry per id
+    stations_table.retain(|s| s.id != id);
     if event == ConnectionChangedEvent::StationConnected {
         stations_table.push(StationNetInfo {
             id,
@@ -129,23 +134,26 @@ fn on_station_connection_changed(
                 RenderProfileSettings::vanilla().to_bits(),
             ),
         });
-    } else if event == ConnectionChangedEvent::StationDisconnected {
-        if let Some(i) = stations_table.iter().position(|s| s.id == id) {
-            stations_table.remove(i);
-        }
     }
 
     CONNECTED_STATION_TABLE_ATOMIC_VIEW.store(Arc::new(stations_table.clone()));
+    drop(stations_table);
 
-    RenderProfileManager::instance()
-        .auto_select_profile(is_valid_online_mode(), new_num_connected > 1);
+    crate::utils::log_event(&format!(
+        "pia station {}: id={id:#x} modded={} stations={new_num_connected}",
+        if event == ConnectionChangedEvent::StationConnected {
+            "connected"
+        } else {
+            "disconnected"
+        },
+        station.is_modded()
+    ));
+
+    RenderProfileManager::instance().auto_select_profile(new_num_connected > 1);
 }
 
 fn send_pia_data_hook(_station: ConnectedStation, data: &mut [u8]) {
-    let latency_bits = LatencySliderManager::instance()
-        .active_latency()
-        .unwrap_or_else(|| LatencySliderManager::instance().selected_latency())
-        .to_bits();
+    let latency_bits = broadcast_latency_bits();
     let rps_bits = match is_in_real_game() {
         false => RenderProfileManager::instance().selected_render_profile_settings(),
         true => RenderProfileManager::active_render_profile_settings(),
@@ -176,9 +184,9 @@ fn receive_pia_data_hook(station: ConnectedStation, data: &[u8]) {
                     .render_profile_settings_bits
                     .store(d.render_profile_settings_bits, Ordering::SeqCst);
             }
-            Err(e) => {
-                println!("Error parsing incoming data: {:?}", e);
-            }
+            // garbage or another mod version: ignore it quietly, this runs
+            // for every packet
+            Err(_) => {}
         }
     }
 }

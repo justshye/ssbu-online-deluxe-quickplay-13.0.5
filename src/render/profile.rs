@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use serde::{de::IntoDeserializer, Deserialize, Deserializer};
 use ssbu_pia_interface::StationConnectionManager;
@@ -6,40 +6,37 @@ use ultelier::sync_guest::{self, profile::DockedProfile, BufferMode, IndexMode, 
 
 use crate::{
     input_poll::InputSnapshot,
-    net::{get_match_status, is_connected, is_in_game, is_valid_online_mode, MatchStatus},
+    net::{get_match_status, is_connected, is_in_game, MatchStatus},
     render::RENDER_CONFIG,
     utils::is_emulator,
 };
 
+/// Layout of the config shared with external plugins through
+/// `ssbu_online_deluxe_set_render_config` (`repr(C)`, so the field order and
+/// types can't change).
+///
+/// Offline play is always Vanilla now, so `menu` and `offline_match` are still
+/// parsed to keep that layout (and old config files) working, but they are
+/// ignored.
 #[repr(C)]
 #[derive(Debug, Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct RenderProfileConfig {
+    #[allow(dead_code)]
     menu: RenderProfile,
+    #[allow(dead_code)]
     offline_match: OfflineMatchRenderProfiles,
     online_match: OnlineMatchRenderProfiles,
-}
-
-trait MatchRenderProfiles {
-    fn singles(&self) -> RenderProfile;
-    fn doubles(&self) -> RenderProfile;
 }
 
 #[repr(C)]
 #[derive(Debug, Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct OfflineMatchRenderProfiles {
+    #[allow(dead_code)]
     singles: RenderProfile,
+    #[allow(dead_code)]
     doubles: RenderProfile,
-}
-
-impl MatchRenderProfiles for OfflineMatchRenderProfiles {
-    fn singles(&self) -> RenderProfile {
-        self.singles
-    }
-    fn doubles(&self) -> RenderProfile {
-        self.doubles
-    }
 }
 
 #[repr(C)]
@@ -67,15 +64,6 @@ impl Default for OnlineMatchRenderProfiles {
                 fps_boost_status: FPSBoostStatus::Unspecified,
             },
         }
-    }
-}
-
-impl MatchRenderProfiles for OnlineMatchRenderProfiles {
-    fn singles(&self) -> RenderProfile {
-        self.singles
-    }
-    fn doubles(&self) -> RenderProfile {
-        self.doubles
     }
 }
 
@@ -214,6 +202,9 @@ impl RenderProfileSettings {
     }
     pub fn less_lag_ultra() -> Self {
         let is_emulator = is_emulator();
+        // Consoles render at 1024x576 so the frame fits in time with immediate
+        // indexing and no vsync; ssbusync then crops the window so the TV
+        // stretches it to full screen (see `maybe_fix_display_crop`).
         let default_res = match is_emulator {
             true => ResolutionLevel::Res1920x1080,
             false => ResolutionLevel::Res1024x576,
@@ -245,7 +236,10 @@ impl RenderProfileSettings {
             RenderProfilePreset::LessLag => RenderProfileSettings::less_lag(),
             RenderProfilePreset::LessLagUltra => RenderProfileSettings::less_lag_ultra(),
             RenderProfilePreset::LessLagDoubles => RenderProfileSettings::less_lag_doubles(),
-            _ => panic!("Must specific a valid render profile"),
+            // "Custom" only describes settings received from other players; as
+            // a choice (e.g. written in config.toml) it falls back to Vanilla
+            // instead of closing the game
+            RenderProfilePreset::Custom => RenderProfileSettings::vanilla(),
         };
         rps.boost_enabled = rp.boost_enabled();
         rps
@@ -337,7 +331,7 @@ impl RenderProfileManager {
     }
     pub fn selected_render_profile_settings(&self) -> RenderProfileSettings {
         RenderProfileSettings::from_bits(self.selected_profile_settings.load(Ordering::SeqCst))
-            .unwrap()
+            .unwrap_or_else(RenderProfileSettings::vanilla)
     }
     pub fn active_render_profile_settings() -> RenderProfileSettings {
         RenderProfileSettings::from_env()
@@ -399,7 +393,7 @@ impl RenderProfileManager {
     pub fn set_auto_mode(&self, auto_mode: bool) {
         self.auto_mode.store(auto_mode, Ordering::SeqCst);
         let num_connected_stations = StationConnectionManager::num_connected_stations();
-        self.auto_select_profile(is_valid_online_mode(), num_connected_stations > 1);
+        self.auto_select_profile(num_connected_stations > 1);
     }
     pub fn poll(
         &self,
@@ -451,17 +445,15 @@ impl RenderProfileManager {
         }
         false
     }
-    pub fn recommended_render_profile(&self, is_online: bool, is_doubles: bool) -> RenderProfile {
+    /// Profile the config asks for in online matches. Offline never gets here:
+    /// offline play is always Vanilla.
+    pub fn recommended_render_profile(&self, is_doubles: bool) -> RenderProfile {
         let rc = RENDER_CONFIG.load();
-        let mrp: &dyn MatchRenderProfiles = if is_online {
-            &rc.render_profile_config.online_match
-        } else {
-            &rc.render_profile_config.offline_match
-        };
+        let online = &rc.render_profile_config.online_match;
         let mut rp = if is_doubles {
-            mrp.doubles().clone()
+            online.doubles
         } else {
-            mrp.singles().clone()
+            online.singles
         };
 
         // if boost status is unspecified, inherit from prev render profile
@@ -474,13 +466,13 @@ impl RenderProfileManager {
 
         rp
     }
-    pub fn auto_select_profile(&self, is_online: bool, is_doubles: bool) {
+    pub fn auto_select_profile(&self, is_doubles: bool) {
         if !self.is_auto_mode() {
             return;
         }
-        let rp = self.recommended_render_profile(is_online, is_doubles);
+        let rp = self.recommended_render_profile(is_doubles);
         self.select_render_profile_immediate(rp);
-        println!("AUTO SELECT RP: {:?}", rp);
+        crate::utils::log_event(&format!("auto select profile: {rp} (doubles={is_doubles})"));
     }
     fn select_render_profile_immediate(&self, rp: RenderProfile) {
         self.selected_profile_settings.store(
@@ -488,110 +480,249 @@ impl RenderProfileManager {
             Ordering::SeqCst,
         );
     }
-    fn apply_render_profile_settings_immediate(rps: &RenderProfileSettings) {
-        let is_emulator = is_emulator();
-
-        // Aplicar resolución directamente
-        let _ = sync_guest::set_default_game_resolution_level(rps.default_resolution_level);
-        let _ = sync_guest::set_dynamic_resolution_enabled(rps.dynamic_res_enabled);
-
-        // Aplicar flags de renderizado de forma segura
-        if let Some(env_flags) = sync_guest::env_flags() {
-            let flags = env_flags
-                .with(
-                    sync_guest::EnvironmentFlags::FPS_BOOST_ENABLED,
-                    rps.boost_enabled && is_emulator,
-                )
-                .with(
-                    sync_guest::EnvironmentFlags::VSYNC_ENABLED,
-                    rps.vsync_enabled,
-                )
-                .with(
-                    sync_guest::EnvironmentFlags::RENDER_OPTS_ENABLED,
-                    rps.render_opts_enabled,
-                )
-                .with(
-                    sync_guest::EnvironmentFlags::TRIPLE_ENABLED,
-                    rps.buffer_mode == BufferMode::Triple,
-                )
-                .with_value(
-                    sync_guest::EnvironmentFlags::INDEX_MODE,
-                    rps.index_mode as u32,
-                );
-            let _ = sync_guest::replace_env_flags(flags);
-        }
-
-        // Overclock protegido: evita el panic en Quickplay
-        let rc = RENDER_CONFIG.load();
-        if rc.overclocker && !is_emulator {
-            let oc_profile = match (RenderProfile::from_settings(&rps).preset, is_in_game()) {
-                (_, false) => DockedProfile::Rest,
-                (
-                    RenderProfilePreset::Vanilla
-                    | RenderProfilePreset::LessLag
-                    | RenderProfilePreset::Custom,
-                    _,
-                ) => DockedProfile::Singles,
-                (RenderProfilePreset::LessLagUltra | RenderProfilePreset::LessLagDoubles, _) => {
-                    DockedProfile::Singles
-                }
-            };
-            let _ = std::panic::catch_unwind(|| {
-                let _ = sync_guest::profile::apply_docked_profile(oc_profile);
-            });
+    /// Flags the profile wants, applied on top of whatever else is set in the
+    /// current flags (swap markers, pacer, ...).
+    fn desired_env_flags(
+        rps: &RenderProfileSettings,
+        current: sync_guest::EnvironmentFlags,
+    ) -> sync_guest::EnvironmentFlags {
+        current
+            .with(
+                sync_guest::EnvironmentFlags::FPS_BOOST_ENABLED,
+                rps.boost_enabled && is_emulator(),
+            )
+            .with(
+                sync_guest::EnvironmentFlags::VSYNC_ENABLED,
+                rps.vsync_enabled,
+            )
+            .with(
+                sync_guest::EnvironmentFlags::RENDER_OPTS_ENABLED,
+                rps.render_opts_enabled,
+            )
+            .with(
+                sync_guest::EnvironmentFlags::TRIPLE_ENABLED,
+                rps.buffer_mode == BufferMode::Triple,
+            )
+            .with_value(
+                sync_guest::EnvironmentFlags::INDEX_MODE,
+                rps.index_mode as u32,
+            )
+    }
+    fn apply_env_flags(rps: &RenderProfileSettings) {
+        if let Some(current) = sync_guest::env_flags() {
+            let _ = sync_guest::replace_env_flags(Self::desired_env_flags(rps, current));
         }
     }
+    fn apply_overclock(rps: &RenderProfileSettings) {
+        if is_emulator() || !RENDER_CONFIG.load().overclocker {
+            return;
+        }
+        let profile = match (RenderProfile::from_settings(rps).preset, is_in_game()) {
+            (_, false) => DockedProfile::Rest,
+            (
+                RenderProfilePreset::Vanilla
+                | RenderProfilePreset::LessLag
+                | RenderProfilePreset::Custom,
+                _,
+            ) => DockedProfile::Singles,
+            // four fighters on screen need the full clocks
+            (RenderProfilePreset::LessLagUltra | RenderProfilePreset::LessLagDoubles, _) => {
+                DockedProfile::Ffa
+            }
+        };
+        let _ = sync_guest::profile::apply_docked_profile(profile);
+    }
+    fn apply_render_profile_settings_immediate(rps: &RenderProfileSettings) {
+        let _ = sync_guest::set_default_game_resolution_level(rps.default_resolution_level);
+        let _ = sync_guest::set_dynamic_resolution_enabled(rps.dynamic_res_enabled);
+        Self::apply_env_flags(rps);
+        Self::apply_overclock(rps);
+    }
+    fn apply_vanilla() {
+        Self::apply_render_profile_settings_immediate(&RenderProfileSettings::vanilla());
+    }
 }
+
+const DRIFT_CHECK_INTERVAL_FRAMES: u32 = 60;
+const DRIFT_MAX_ATTEMPTS: u8 = 3;
+const DRIFT_FLAGS_MASK: u32 = sync_guest::EnvironmentFlags::TRIPLE_ENABLED
+    | sync_guest::EnvironmentFlags::INDEX_MODE
+    | sync_guest::EnvironmentFlags::VSYNC_ENABLED
+    | sync_guest::EnvironmentFlags::RENDER_OPTS_ENABLED
+    | sync_guest::EnvironmentFlags::FPS_BOOST_ENABLED;
+const SWAPPING_FLAGS_MASK: u32 =
+    sync_guest::EnvironmentFlags::SWAPPING_BUFFER | sync_guest::EnvironmentFlags::SWAPPING_INDEX;
+
+static DRIFT_COUNTDOWN: AtomicU32 = AtomicU32::new(DRIFT_CHECK_INTERVAL_FRAMES);
+static DRIFT_ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 
 pub(crate) fn match_init() {
     crate::net::mark_arena_mode_for_ssbusync();
-    let match_status = get_match_status();
-    let is_valid_online_mode = is_valid_online_mode();
-    let is_conn = is_connected();
-    let in_real_online_match =
-        match_status != MatchStatus::Training && (is_valid_online_mode || is_conn);
+    DRIFT_COUNTDOWN.store(DRIFT_CHECK_INTERVAL_FRAMES, Ordering::Relaxed);
+    DRIFT_ATTEMPTS.store(0, Ordering::Relaxed);
 
-    if in_real_online_match {
-        if RenderProfileManager::instance().is_auto_mode() {
-            RenderProfileManager::instance()
-                .auto_select_profile(true, match_status == MatchStatus::Doubles);
-            RenderProfileManager::instance().apply_selected_profile_settings();
-        } else {
-            let selected_settings =
-                RenderProfileManager::instance().selected_render_profile_settings();
-            RenderProfileManager::apply_render_profile_settings_immediate(&selected_settings);
+    let match_status = get_match_status();
+    let is_online_match = match_status != MatchStatus::Training && is_connected();
+    if is_online_match {
+        let manager = RenderProfileManager::instance();
+        if manager.is_auto_mode() {
+            manager.auto_select_profile(match_status == MatchStatus::Doubles);
         }
+        manager.apply_selected_profile_settings();
+        crate::utils::log_event(&format!(
+            "match init: online, profile {}",
+            manager.selected_render_profile()
+        ));
+    } else {
+        // offline matches and training always run the stock settings
+        RenderProfileManager::apply_vanilla();
+        crate::utils::log_event("match init: offline, vanilla");
     }
 }
 
-/// Re-applies the selected render profile if the live environment flags have
-/// drifted from it during a match.
+/// Checks (about once a second) that the render flags the game is running
+/// with still match the selected profile during an online match, and puts them
+/// back if something reverted them.
+///
+/// Only the flags are compared: resolution and overclock are left alone, and
+/// nothing is done while ssbusync is in the middle of swapping buffers (the
+/// real buffer mode lags behind the requested one during a swap, which used to
+/// look like drift and caused a reapply loop). Gives up after a few attempts
+/// per match in case ssbusync deliberately refuses the change.
 pub(crate) fn maybe_reapply_match_profile() {
-    if !crate::net::is_in_real_game() {
+    if !crate::net::is_in_valid_online_game() {
+        return;
+    }
+    let countdown = DRIFT_COUNTDOWN.load(Ordering::Relaxed);
+    if countdown > 0 {
+        DRIFT_COUNTDOWN.store(countdown - 1, Ordering::Relaxed);
+        return;
+    }
+    DRIFT_COUNTDOWN.store(DRIFT_CHECK_INTERVAL_FRAMES, Ordering::Relaxed);
+
+    let attempts = DRIFT_ATTEMPTS.load(Ordering::Relaxed);
+    if attempts >= DRIFT_MAX_ATTEMPTS {
+        return;
+    }
+    let Some(current) = sync_guest::env_flags() else {
+        return;
+    };
+    if current.bits() & SWAPPING_FLAGS_MASK != 0 {
         return;
     }
     let selected = RenderProfileManager::instance().selected_render_profile_settings();
-    let active = RenderProfileManager::active_render_profile_settings();
-    if selected.to_bits() != active.to_bits() {
-        println!("RENDER PROFILE DRIFT DETECTED, REAPPLYING SELECTED PROFILE");
-        RenderProfileManager::apply_render_profile_settings_immediate(&selected);
+    let wanted = RenderProfileManager::desired_env_flags(&selected, current);
+    if (wanted.bits() ^ current.bits()) & DRIFT_FLAGS_MASK == 0 {
+        return;
     }
+    DRIFT_ATTEMPTS.store(attempts + 1, Ordering::Relaxed);
+    crate::utils::log_event(&format!(
+        "render flags drifted (attempt {}): current={:#x} wanted={:#x}, reapplying",
+        attempts + 1,
+        current.bits(),
+        wanted.bits()
+    ));
+    crate::net::mark_arena_mode_for_ssbusync();
+    RenderProfileManager::apply_env_flags(&selected);
 }
 
 pub(crate) fn match_cleanup() {
-    println!("[PROFILE] match_cleanup called");
-    let rc = RENDER_CONFIG.load();
-    let menu_rp = rc.render_profile_config.menu;
-    println!("[PROFILE] match_cleanup applying menu profile: {:?}", menu_rp);
-    RenderProfileManager::apply_render_profile_settings_immediate(
-        &RenderProfileSettings::from_render_profile(menu_rp),
-    );
+    RenderProfileManager::apply_vanilla();
+}
+
+/// Frames the window crop may lag behind a resolution change before we step in.
+/// ssbusync itself needs as many frames as there are buffers in flight (1-3),
+/// and nothing is done while a buffer swap is still running, so this is plenty.
+const CROP_GRACE_FRAMES: u32 = 10;
+/// The first retries are quick; if they don't take, keep trying at a slower
+/// pace (about every 2 seconds) instead of giving up.
+const CROP_FAST_RETRIES: u8 = 3;
+const CROP_SLOW_GRACE_FRAMES: u32 = 120;
+/// Total retries per requested resolution, in case ssbusync can't crop at all.
+const CROP_MAX_RETRIES: u8 = 8;
+
+static CROP_MISMATCH_FRAMES: AtomicU32 = AtomicU32::new(0);
+static CROP_RETRIES: AtomicU8 = AtomicU8::new(0);
+static CROP_LAST_REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+fn pack_resolution(res: &sync_guest::Resolution) -> u64 {
+    ((res.width as u64) << 32) | res.height as u64
+}
+
+/// Makes sure the picture is stretched to the whole screen after a resolution
+/// change. Called every frame.
+///
+/// How ssbusync does it (same code in 1.3.0 and 1.3.2): after the render
+/// resolution changes it counts frames, and when the count is *exactly* the
+/// number of buffers in flight it crops the window to the new size (the TV
+/// then scales that crop to full screen) and records it as the apparent
+/// resolution. LLUltra changes the resolution and switches triple -> double
+/// buffering at the same time; if the switch lands on the wrong frame the count
+/// skips past the new buffer number, the crop never happens, and the game shows
+/// up small in the top-left corner (with the old frame around it) until the
+/// next resolution change.
+///
+/// Here: once no buffer swap is running, if the apparent resolution still
+/// differs from the requested one after a few frames, the same resolution is
+/// requested again so ssbusync restarts its count with the buffer number
+/// already settled.
+pub(crate) fn maybe_fix_display_crop() {
+    let (Some(requested), Some(apparent), Some(flags)) = (
+        sync_guest::current_game_resolution(),
+        sync_guest::apparent_game_resolution(),
+        sync_guest::env_flags(),
+    ) else {
+        return;
+    };
+
+    let requested_bits = pack_resolution(&requested);
+    if CROP_LAST_REQUESTED.swap(requested_bits, Ordering::Relaxed) != requested_bits {
+        CROP_RETRIES.store(0, Ordering::Relaxed);
+        CROP_MISMATCH_FRAMES.store(0, Ordering::Relaxed);
+    }
+    if requested_bits == pack_resolution(&apparent) || flags.bits() & SWAPPING_FLAGS_MASK != 0 {
+        CROP_MISMATCH_FRAMES.store(0, Ordering::Relaxed);
+        return;
+    }
+    let retries = CROP_RETRIES.load(Ordering::Relaxed);
+    if retries >= CROP_MAX_RETRIES {
+        return;
+    }
+    let grace = if retries < CROP_FAST_RETRIES {
+        CROP_GRACE_FRAMES
+    } else {
+        CROP_SLOW_GRACE_FRAMES
+    };
+    if CROP_MISMATCH_FRAMES.fetch_add(1, Ordering::Relaxed) + 1 < grace {
+        return;
+    }
+    CROP_MISMATCH_FRAMES.store(0, Ordering::Relaxed);
+    let Some(Some(level)) = sync_guest::default_game_resolution_level() else {
+        return;
+    };
+    CROP_RETRIES.store(retries + 1, Ordering::Relaxed);
+
+    // ssbusync only re-applies when the value changes, so step to a
+    // neighbouring level and straight back. Both writes usually land before
+    // ssbusync's next frame, so it simply re-applies the same resolution.
+    let neighbour = if level == ResolutionLevel::Res1920x1080 {
+        ResolutionLevel::Res1600x900
+    } else {
+        ResolutionLevel::Res1920x1080
+    };
+    let _ = sync_guest::set_default_game_resolution_level(neighbour);
+    let _ = sync_guest::set_default_game_resolution_level(level);
+
+    crate::utils::log_event(&format!(
+        "display crop stuck at {}x{} for {}x{}, re-requesting the resolution (try {})",
+        apparent.width,
+        apparent.height,
+        requested.width,
+        requested.height,
+        retries + 1
+    ));
 }
 
 pub(super) fn on_nro_load() {
-    let rc = RENDER_CONFIG.load();
-    let menu_rp = rc.render_profile_config.menu;
-    RenderProfileManager::apply_render_profile_settings_immediate(
-        &RenderProfileSettings::from_render_profile(menu_rp),
-    );
+    RenderProfileManager::apply_vanilla();
 }

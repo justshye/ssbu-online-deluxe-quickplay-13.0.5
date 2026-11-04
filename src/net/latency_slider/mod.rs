@@ -143,33 +143,59 @@ impl LatencySliderManager {
     }
 }
 
+/// The delay we tell the other players about. For "Auto" that is the number of
+/// frames that was really applied, not the "auto" marker, so they see the real
+/// value instead of their own guess.
+pub fn broadcast_latency_bits() -> u8 {
+    let manager = LatencySliderManager::instance();
+    let latency = manager
+        .active_latency()
+        .unwrap_or_else(|| manager.selected_latency());
+    if latency.buffer.load(Ordering::SeqCst) == VALUE_AUTO {
+        let last_auto = LAST_AUTO.load(Ordering::SeqCst);
+        if last_auto >= 0 {
+            return last_auto as u8;
+        }
+    }
+    latency.to_bits()
+}
+
 #[skyline::hook(offset = 0x16ccab8, inline)]
 unsafe fn set_online_latency(ctx: &InlineCtx) {
-    println!("SET ONLINE LATENCY");
     crate::net::mark_arena_mode_for_ssbusync();
     let reg_ptr = ctx.registers[19].x() as *mut u8;
-    
-    // Comprobación de seguridad obligatoria para evitar crasheos en Quickplay/Elite
     if reg_ptr.is_null() {
         return;
     }
 
-    let auto = *reg_ptr;
-    LAST_AUTO.store(auto as i8, Ordering::SeqCst);
-    
-    let buffer = LatencySliderManager::instance()
-        .selected_latency
-        .buffer
-        .load(Ordering::SeqCst);
-        
-    LatencySliderManager::instance()
+    let game = *reg_ptr;
+    let manager = LatencySliderManager::instance();
+    let selected = manager.selected_latency.buffer.load(Ordering::SeqCst);
+    manager
         .active_latency
         .buffer
-        .store(buffer, Ordering::SeqCst);
-        
-    if buffer >= 0 {
-        *reg_ptr = buffer as u8;
-    }
+        .store(selected, Ordering::SeqCst);
+
+    // "Auto" keeps the game's own value. The game computes it right here from
+    // the measured round trip time: base (1-4 frames, depends on the ping and
+    // the connection) + round(rtt / 2 * 1.1 * 60 / 1000), capped at 25. Going
+    // lower than that makes the game wait for remote inputs (slow motion).
+    let applied = if selected >= 0 {
+        selected as u8
+    } else {
+        LAST_AUTO.store(game as i8, Ordering::SeqCst);
+        game
+    };
+    *reg_ptr = applied;
+
+    // x19 points at the delay byte of the game's latency object (offset 0x41);
+    // log the inputs the game used so a strange "Auto" can be explained.
+    let base = *reg_ptr.add(2);
+    let has_extra_frame = *reg_ptr.sub(1) != 0;
+    let object_mode = (reg_ptr.sub(0x11) as *const u32).read_unaligned();
+    crate::utils::log_event(&format!(
+        "set online latency: game={game} (base={base} extra={has_extra_frame} mode={object_mode}) selected={selected} applied={applied}"
+    ));
 }
 
 pub(crate) fn match_cleanup() {
@@ -177,6 +203,7 @@ pub(crate) fn match_cleanup() {
         .active_latency
         .buffer
         .store(VALUE_UNKNOWN, Ordering::SeqCst);
+    LAST_AUTO.store(VALUE_UNKNOWN, Ordering::SeqCst);
 }
 
 pub(super) fn install() {

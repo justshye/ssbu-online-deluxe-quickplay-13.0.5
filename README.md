@@ -17,15 +17,17 @@ This repository is an enhanced fork of [saad-script/ssbu-online-deluxe](https://
 
 ## 🌟 What's New in this Fork?
 
-| Feature | Upstream (saad-script v1.4.1) | This Fork (Quickplay & Stealth Edition) |
+| Feature | Upstream (saad-script v1.4.3) | This Fork (Quickplay & Stealth Edition) |
 | :--- | :--- | :--- |
 | **Quickplay & Elite Smash** | ❌ Render profiles & latency slider locked out (vanilla only) | ✅ **Fully Unlocked**: LessLag, LLUltra, LLDoubles, and Latency Slider work in Quickplay & Elite Smash |
 | **ssbusync Restriction** | ⚠️ Reverts to Vanilla when entering Quickplay | ✅ **Automated Arena Bypass**: Keeps render profiles active across all online matchmaking |
-| **Profile Drift Correction** | ❌ None (profiles can be lost mid-game) | ✅ **Active Drift Detection**: Live per-frame verification re-applies profile if game engine reverts |
-| **Matchmaking & Loading Stability** | ⚠️ Crashes on loading screens, stage load & queue shifts | ✅ **Transition Grace Period**: 300-frame guard eliminates transition and pane null-dereference crashes |
+| **Profile Drift Correction** | ❌ None (profiles can be lost mid-game) | ✅ **Active Drift Detection**: Checks the render flags once per second (never mid buffer swap, max 3 retries per match) and re-applies the profile if they were reverted |
+| **Matchmaking & Loading Stability** | ⚠️ Crashes on loading screens, stage load & queue shifts | ✅ **Verified scene hooks**: online modes are detected from the game's own scene factories (checked against the 13.0.5 executable), CSS pane walks are null-checked |
 | **Stealth Mode (Anti-Detection)** | ❌ Not available (broadcasts mod beacon `0x45` & custom PIA data) | ✅ **Kernel SVC 0x6 Memory Patching**: Zero packet broadcast, suppresses `[Wired]`/`[Wifi]` tags, 100% vanilla appearance |
 | **Dynamic Resolution in Quickplay** | ❌ Disabled in Quickplay | ✅ **Enabled**: Maintains smooth frametimes during zoom-in finishes and intensive effects |
-| **ssbusync-guest Crash Handler** | ⚠️ Aborts with panic if remote API symbol is missing | ✅ **Patched vendored crate**: Graceful failover with zero crashes |
+| **ssbusync API check** | ⚠️ Aborts with panic if the remote API symbol is missing | ✅ **Checked before install**: the game keeps running (without render profiles) if `libssbusync` is missing or is a different API version |
+| **Offline play** | Uses the configured offline profile | ✅ **Always Vanilla**, and the delay/profile options are not shown offline |
+| **Auto delay** | Uses the value the game proposes | ✅ **Computed from the real ping** of the slowest opponent (see `CAMBIOS.md`) |
 
 ---
 
@@ -36,13 +38,13 @@ In the upstream version, SSBU's render optimizations (`ssbusync`) and custom lat
 
 - **Dynamic Arena Marking (`ssbusync_restrict_mark_arena_mode`)**: Hooks and injects the arena flag during Quickplay/Elite matchmaking.
 - **Smart Refresh Throttling**: ssbusync wipes mode flags across scene transitions; this fork refreshes the arena mark every ~60 frames without flooding the console log.
-- **Render Profile Drift Detection**: During real matches, the mod continuously audits live graphics flags against the player's selected profile (`LessLag`, `LLUltra`, etc.) and automatically re-applies it if the engine attempts to revert.
+- **Render Profile Drift Detection**: During real matches, the mod checks the live render flags once per second against the player's selected profile (`LessLag`, `LLUltra`, etc.) and automatically re-applies it if the engine attempts to revert.
 - **Latency Slider in Quickplay**: The 0f–25f input buffer slider is fully functional in official Quickplay and Elite Smash.
 
 ### 2. 🛡️ Anti-Crash & Matchmaking Stability System
 Quickplay matchmaking involves rapid transitions between background matchmaking, the training waiting room, stage loading, and real matches. Upstream suffered from severe stability issues:
 
-- **Transition Grace Period (`TRANSITION_GRACE_FRAMES = 300`)**: When a scene transition or stage pre-setup begins, unsafe UI pane modifications and ssbusync calls are suspended for a 300-frame (~5-second) buffer window. This prevents crashes while the render pipeline and memory layout are tearing down or rebuilding.
+- **Verified scene hooks**: quickplay / Elite Smash (`OnlineMeleeAnyScene`, `0x22d9d10`), background matchmaking (`OnlineMeleeParallelScene`, `0x22d9c40`) and arenas (`OnlineMeleeRoomTopScene`, `0x22d9b50`) are hooked inside the game's scene factories, the same spots libssbusync uses. See `CAMBIOS.md`.
 - **Null Pointer Dereference Protection**: Added strict null-pointer validation (`reg_ptr.is_null()`) in the latency slider hook to prevent fatal memory exceptions during rapid scene changes.
 - **State Preservation**: Prevents the main menu hook from prematurely resetting `MatchConnectionStatus` to `Offline` during internal Quickplay matchmaking handoffs.
 - **Untracked Match Fallback**: Matches that begin without an explicit arena or local handle are automatically recognized and classified as Quickplay instead of entering an invalid state.
@@ -65,12 +67,8 @@ Enabling `stealth_mode = true` in `config.toml` provides complete privacy:
 ### 4. ⚡ Dynamic Resolution Scaling (Perf Scaler) in Quickplay
 The upstream mod intentionally exited early if Quickplay mode was active. This fork re-enables `sync_guest` dynamic resolution scaling across all online modes, ensuring rock-solid 60 FPS during heavy moves, critical-hit zoom-ins, and Sephiroth’s Gigaflare.
 
-### 5. 📦 Vendored & Hardened `smash-ultelier`
-Patched `vendor/smash-ultelier/crates/sync-guest/src/lib.rs` to eliminate:
-```rust
-panic!("[ssbusync] Unable to read remote api version");
-```
-If an API version cannot be read or matched, it fails silently and safely rather than crashing the game process.
+### 5. 📦 Plain upstream `smash-ultelier`
+The mod now builds against the public `smash-ultelier` crate (no `vendor/` folder needed). Since its `install()` panics when the ssbusync API is missing or has another version, the mod checks `api_version()` first and simply runs without render profiles in that case (the reason is written to `events.log`).
 
 ---
 
@@ -135,12 +133,8 @@ stealth_mode = true
 overclocker = true
 
 [render_profile_config]
-# Profile used in menus (recommended: "Vanilla")
-menu = "Vanilla"
-
-# Profiles applied for offline matches
-offline_match.singles = "Vanilla"
-offline_match.doubles = "Vanilla"
+# Offline play (menus and matches) is always Vanilla; `menu` and
+# `offline_match` are still accepted in old config files but ignored.
 
 # Profiles selected automatically when in 'Auto' mode
 online_match.singles = "LessLagUltra"

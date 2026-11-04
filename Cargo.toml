@@ -1,6 +1,6 @@
 [package]
 name = "ssbu-online-deluxe"
-version = "1.4.1"
+version = "1.4.3"
 authors = ["saad-script"]
 edition = "2021"
 
@@ -33,7 +33,3 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 lto = true
-
-[patch.'https://github.com/project-ultelier/smash-ultelier.git']
-ultelier = { path = "vendor/smash-ultelier" }
-

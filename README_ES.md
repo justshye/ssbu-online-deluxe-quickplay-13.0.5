@@ -17,15 +17,17 @@ Este repositorio es un fork mejorado de [saad-script/ssbu-online-deluxe](https:/
 
 ## 🌟 ¿Qué hay de nuevo en este Fork?
 
-| Característica | Repositorio Original (saad-script v1.4.1) | Este Fork (Edición Quickplay & Stealth) |
+| Característica | Repositorio Original (saad-script v1.4.3) | Este Fork (Edición Quickplay & Stealth) |
 | :--- | :--- | :--- |
 | **Quickplay y Smash VIP Oficial** | ❌ Deshabilitado (bloqueado a Vanilla) | ✅ **Completamente Desbloqueado**: Perfiles LessLag, LLUltra, LLDoubles y Latency Slider funcionan en Quickplay |
 | **Restricción de ssbusync** | ⚠️ ssbusync fuerza modo Vanilla al entrar a Quickplay | ✅ **Bypass Automático**: Marca modo Arena periódicamente manteniendo las optimizaciones activas |
 | **Corrección de Drift de Perfiles** | ❌ Inexistente (el juego podía resetear los gráficos) | ✅ **Detección Activa de Drift**: Si el motor revierte las flags gráficas, el mod las reaplica al instante en pleno combate |
-| **Estabilidad en Matchmaking y Cargas** | ⚠️ Frecuentes crasheos en transiciones, salas de espera y pantallas de carga | ✅ **Periodo de Gracia de 300 Frames**: Pausa operaciones riesgosas en transiciones y añade protección null-pointer |
+| **Estabilidad en Matchmaking y Cargas** | ⚠️ Frecuentes crasheos en transiciones, salas de espera y pantallas de carga | ✅ **Hooks de escena verificados**: los modos online se detectan en las funciones del juego que crean cada escena (comprobado con el ejecutable 13.0.5) y el recorrido de paneles de la CSS comprueba punteros nulos |
 | **Modo Sigilo (Anti-Detección)** | ❌ No disponible (emite baliza `0x45`, sufijos de red y paquetes custom) | ✅ **Parche de Memoria Kernel SVC 0x6**: Cero paquetes emitidos, anula baliza `0x45`, invisible para oponentes |
 | **Resolución Dinámica en Quickplay** | ❌ Excluida explícitamente en el código | ✅ **Habilitada**: Mantiene los 60 FPS estables en golpes críticos, zoom-in y Gigaflare de Sefirot |
-| **Manejo de Errores de ssbusync-guest** | ⚠️ Crashea con pánico si el símbolo de API remota no responde | ✅ **Crate Vendeado y Parcheado**: Falla silenciosa y segura sin cerrar el juego |
+| **Comprobación de la API de ssbusync** | ⚠️ Crashea con pánico si el símbolo de API remota no responde | ✅ **Se comprueba antes de instalar**: si falta `libssbusync` o es otra versión de la API, el juego sigue (sin perfiles de render) |
+| **Offline** | Usa el perfil offline configurado | ✅ **Siempre Vanilla**, y no salen las opciones de delay/perfil offline |
+| **Delay Auto** | Usa el valor que propone el juego | ✅ **Calculado con el ping real** del peor rival (ver `CAMBIOS.md`) |
 
 ---
 
@@ -36,13 +38,13 @@ En la versión original, las optimizaciones de renderizado (`ssbusync`) y la mod
 
 - **Marcado Dinámico de Arena (`ssbusync_restrict_mark_arena_mode`)**: Inyecta el símbolo de arena en las llamadas a `ssbusync` durante Quickplay y Smash VIP.
 - **Throttling Inteligente**: Dado que `ssbusync` limpia sus flags en cada transición de escena, este fork refresca el estado cada ~60 frames de manera throttled para no saturar el log ni consumir CPU.
-- **Detección de Deriva (Drift) de Render**: Durante la partida en vivo, el mod compara frame a frame las flags de hardware activas contra el perfil elegido por el jugador (`LessLag`, `LLUltra`, etc.). Si el juego intenta volver a Vanilla, lo fuerza de nuevo inmediatamente.
+- **Detección de Deriva (Drift) de Render**: Durante la partida en vivo, el mod compara una vez por segundo las flags de hardware activas contra el perfil elegido por el jugador (`LessLag`, `LLUltra`, etc.). Si el juego intenta volver a Vanilla, lo fuerza de nuevo inmediatamente.
 - **Latency Slider en Quickplay**: Permite ajustar los frames de buffer de entrada (`0f` a `25f`, o `Auto`) en Quickplay y Elite Smash.
 
 ### 2. 🛡️ Arquitectura Anti-Crasheos y Estabilidad
 El matchmaking de Quickplay alterna rápidamente entre búsqueda en segundo plano, la sala de entrenamiento previa, carga de escenarios y la partida real. La versión original sufría cuelgues críticos:
 
-- **Frames de Gracia en Transiciones (`TRANSITION_GRACE_FRAMES = 300`)**: Al iniciar una carga o cambio de pantalla, el mod activa una ventana de gracia de 300 frames (~5 segundos) donde suspende de forma segura la manipulación de paneles UI y llamadas a la GPU, evitando accesos a memoria destruida durante el cambio de escena.
+- **Hooks de escena verificados**: quickplay / Élite (`OnlineMeleeAnyScene`, `0x22d9d10`), matchmaking en segundo plano (`OnlineMeleeParallelScene`, `0x22d9c40`) y arenas (`OnlineMeleeRoomTopScene`, `0x22d9b50`) se enganchan dentro de las funciones que crean cada escena, en los mismos sitios que usa libssbusync. Ver `CAMBIOS.md`.
 - **Protección Null-Pointer**: Se incorporó validación estricta de punteros nulos (`reg_ptr.is_null()`) en el hook del slider de latencia, eliminando los clásicos cierres forzosos al conectar con rivales.
 - **Preservación de Estado de Matchmaking**: Se previene que el hook del menú principal resetee erróneamente el estado de conexión a `Offline` durante las transiciones internas de Quickplay.
 - **Fallback para Partidas no Catalogadas**: Si una partida inicia sin panel de arena registrado, el mod la clasifica automáticamente como Quickplay en lugar de quedar en un estado nulo indefinido.
@@ -65,12 +67,8 @@ Activando `stealth_mode = true` en el `config.toml`:
 ### 4. ⚡ Escalador de Rendimiento en Quickplay
 Se eliminó la restricción que desactivaba el escalador en Quickplay. La resolución dinámica ahora actúa durante los zoom-ins de golpes finales y movimientos pesados (como el Gigaflare de Sefirot), garantizando 60 FPS sin caídas de frames en el juego competitivo.
 
-### 5. 📦 Parche de `smash-ultelier`
-Se vendió y modificó la librería invitada `vendor/smash-ultelier/crates/sync-guest/src/lib.rs` eliminando el fallo fatal:
-```rust
-panic!("[ssbusync] Unable to read remote api version");
-```
-Si la versión de la API no está presente o difiere, continúa de manera segura sin interrumpir la ejecución del juego.
+### 5. 📦 `smash-ultelier` público, sin vendor
+El mod compila con el crate público de `smash-ultelier` (ya no hace falta la carpeta `vendor/`). Como su `install()` hace `panic` si la API de ssbusync no está o es de otra versión, el mod comprueba `api_version()` antes y, si no cuadra, sigue sin perfiles de render (el motivo queda en `events.log`).
 
 ---
 

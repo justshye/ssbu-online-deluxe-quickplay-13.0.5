@@ -75,12 +75,13 @@ const PERM_R: u32 = 1;
 /// the kernel's own memory map instead of guesses about module layout.
 unsafe fn query_memory(addr: usize) -> Option<MemoryInfo> {
     let mut info = core::mem::MaybeUninit::<MemoryInfo>::uninit();
-    let mut page_info: u32 = 0;
     let result: usize;
     core::arch::asm!(
         "svc #0x6",
         inlateout("x0") info.as_mut_ptr() as usize => result,
-        in("x1") &mut page_info,
+        // the kernel returns the page info in w1 (unused here), so x1 is
+        // clobbered and must not be treated as an input that survives
+        lateout("x1") _,
         in("x2") addr,
         out("x8") _,
         options(nostack),
@@ -115,6 +116,8 @@ unsafe fn find_beacon_site(text_base: usize, text_size: usize) -> Option<usize> 
 pub(super) fn arm() {
     if crate::render::stealth_mode_enabled() {
         PATCH_STATE.store(STATE_ARMED, Ordering::SeqCst);
+    } else {
+        crate::utils::log_event("stealth: off, other modded players can see your info");
     }
 }
 
@@ -150,17 +153,17 @@ pub fn tick() {
             let verified =
                 patched && unsafe { *(site as *const u32) } == TAG_CONST_MOVZ_ZERO;
             if verified {
-                println!(
-                    "[stealth] pia manager beacon suppressed at {site:#x} — modded flag and interface type will not be broadcast"
-                );
+                crate::utils::log_event(&format!(
+                    "stealth: pia manager beacon suppressed at {site:#x}, modded flag and interface type are not broadcast"
+                ));
             } else {
-                println!(
-                    "[stealth] WARNING: found manager beacon at {site:#x} but patching failed — we may still be identifiable as modded"
-                );
+                crate::utils::log_event(&format!(
+                    "stealth: WARNING found manager beacon at {site:#x} but patching failed, we may still be identifiable as modded"
+                ));
             }
         }
-        None => println!(
-            "[stealth] WARNING: manager beacon signature not found (unknown libssbu_pia_manager version?) — we may still be identifiable as modded"
+        None => crate::utils::log_event(
+            "stealth: WARNING manager beacon signature not found (unknown libssbu_pia_manager version?), we may still be identifiable as modded",
         ),
     }
     PATCH_STATE.store(STATE_SETTLED, Ordering::SeqCst);
