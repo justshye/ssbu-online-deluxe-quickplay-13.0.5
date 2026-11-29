@@ -22,8 +22,21 @@ jobs:
       - name: Install cargo-skyline
         run: cargo install cargo-skyline
 
+      # - name: Install Skyline toolchain
+      #   run: cargo skyline update-std
+      
+      - name: Diagnose GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Checking GitHub API..."
+          curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/skyline-rs/rust-src/commits?sha=skyline\&per_page=1 \
+            | head -c 2000
+
       - name: Install Skyline toolchain
         run: cargo skyline update-std
+
 
       - name: Build NRO
         run: cargo skyline build --release
