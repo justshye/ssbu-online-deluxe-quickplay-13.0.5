@@ -10,18 +10,20 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Install Rust Nightly
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
 
       - name: Install cargo-skyline
         run: cargo install cargo-skyline
+
+      - name: Install Skyline toolchain
+        run: cargo skyline update-std
 
       - name: Build NRO
         run: cargo skyline build --release
